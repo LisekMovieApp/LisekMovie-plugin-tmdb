@@ -14,21 +14,20 @@
 //! response gets mapped onto [`TmdbMovieMatch`]/[`TmdbSeriesMatch`] and
 //! then onto [`lisek_plugin_api::ProviderMatch`].
 
-use std::sync::LazyLock;
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
 use std::time::Duration;
 
 use async_trait::async_trait;
 use lisek_plugin_api::{
     DirectId, MediaKind, MetadataProvider, MovieQuery, PersonRole, ProviderCandidate, ProviderEpisode,
-    ProviderError, ProviderMatch, ProviderPerson, ProviderPersonDetails, ProviderSeason,
-    SeriesQuery,
+    ProviderError, ProviderImage, ProviderMatch, ProviderPerson, ProviderPersonDetails, ProviderSeason,
+    ProviderSeasonDetails, SeriesQuery, extended, lenient, matching, net,
 };
-use regex::Regex;
 use serde::Deserialize;
 use thiserror::Error;
 
 const DEFAULT_BASE_URL: &str = "https://api.themoviedb.org/3";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Poster/backdrop image *paths* TMDB returns (e.g. `/abc123.jpg`) are not
 /// full URLs — the actual image lives behind TMDB's separate image CDN,
@@ -51,11 +50,25 @@ pub enum TmdbError {
     UnexpectedResponse(String),
     #[error("TMDB has no such item")]
     NotFound,
+    #[error("TMDB's request limit is reached")]
+    RateLimited { retry_after: Option<Duration> },
 }
 
+/// Never the request's address: it carries the API key.
 impl From<reqwest::Error> for TmdbError {
     fn from(err: reqwest::Error) -> Self {
-        TmdbError::Request(err.to_string())
+        net::request_error(err).into()
+    }
+}
+
+impl From<ProviderError> for TmdbError {
+    fn from(err: ProviderError) -> Self {
+        match err {
+            ProviderError::Request(msg) => TmdbError::Request(msg),
+            ProviderError::Unauthorized => TmdbError::Unauthorized,
+            ProviderError::UnexpectedResponse(msg) => TmdbError::UnexpectedResponse(msg),
+            ProviderError::RateLimited { retry_after } => TmdbError::RateLimited { retry_after },
+        }
     }
 }
 
@@ -66,6 +79,7 @@ impl From<TmdbError> for ProviderError {
             TmdbError::Unauthorized => ProviderError::Unauthorized,
             TmdbError::UnexpectedResponse(msg) => ProviderError::UnexpectedResponse(msg),
             TmdbError::NotFound => ProviderError::UnexpectedResponse("not found".to_string()),
+            TmdbError::RateLimited { retry_after } => ProviderError::RateLimited { retry_after },
         }
     }
 }
@@ -105,30 +119,47 @@ pub struct TmdbImages {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(bound = "T: serde::de::DeserializeOwned")]
 struct SearchResponse<T> {
+    #[serde(default, deserialize_with = "lenient::list")]
     results: Vec<T>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct RawImage {
     file_path: String,
+    #[serde(default, deserialize_with = "lenient::text")]
     iso_639_1: Option<String>,
-    #[serde(default)]
-    vote_average: f64,
+    #[serde(default, deserialize_with = "lenient::float")]
+    vote_average: Option<f64>,
+    #[serde(default, deserialize_with = "lenient::int")]
+    width: Option<u32>,
+    #[serde(default, deserialize_with = "lenient::int")]
+    height: Option<u32>,
 }
 
-#[derive(Debug, Deserialize)]
+impl RawImage {
+    fn votes(&self) -> f64 {
+        self.vote_average.unwrap_or(0.0)
+    }
+
+    fn language(&self) -> Option<&str> {
+        self.iso_639_1.as_deref().filter(|l| !l.is_empty() && *l != "xx")
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct ImagesResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     posters: Vec<RawImage>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     backdrops: Vec<RawImage>,
     /// Transparent title-logo artwork — the asset the admin asked for so
     /// the Hero Banner can show a real logo image instead of plain HTML
     /// text. TMDB has no "banner" (wide artwork) image type at all
     /// alongside this one — see [`lisek_plugin_api::ProviderMatch`]'s own
     /// doc comment for why `banner_url` stays unset from this provider.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     logos: Vec<RawImage>,
 }
 
@@ -158,57 +189,70 @@ fn pick_best_image<'a>(images: &'a [RawImage], primary_language: &str) -> Option
         images
             .iter()
             .filter(|image| image.iso_639_1.as_deref() == Some(lang))
-            .max_by(|a, b| {
-                a.vote_average
-                    .partial_cmp(&b.vote_average)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+            .max_by(|a, b| a.votes().total_cmp(&b.votes()))
     };
     let best_untagged = || -> Option<&'a RawImage> {
         images
             .iter()
-            .filter(|image| image.iso_639_1.is_none())
-            .max_by(|a, b| {
-                a.vote_average
-                    .partial_cmp(&b.vote_average)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+            .filter(|image| image.language().is_none())
+            .max_by(|a, b| a.votes().total_cmp(&b.votes()))
     };
     let best_overall = || -> Option<&'a RawImage> {
-        images.iter().max_by(|a, b| {
-            a.vote_average
-                .partial_cmp(&b.vote_average)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
+        images.iter().max_by(|a, b| a.votes().total_cmp(&b.votes()))
     };
 
+    let primary_language = language_of(primary_language);
     best_in(primary_language)
         .or_else(|| (primary_language != "en").then(|| best_in("en")).flatten())
         .or_else(best_untagged)
         .or_else(best_overall)
 }
 
+/// `pl` out of `pl-PL`: TMDB tags pictures with two letters.
+fn language_of(primary_language: &str) -> &str {
+    primary_language.split(['-', '_']).next().unwrap_or(primary_language)
+}
+
+/// `include_image_language`: the language asked for, English and pictures
+/// without text (<https://developer.themoviedb.org/docs/image-languages>).
+fn image_languages(primary_language: &str) -> String {
+    match language_of(primary_language) {
+        "en" => "en,null".to_string(),
+        other => format!("{other},en,null"),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct RawMovieResult {
     id: u64,
+    #[serde(default, deserialize_with = "lenient::string")]
+    original_title: String,
+    #[serde(default, deserialize_with = "lenient::string")]
     title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     release_date: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     overview: String,
+    #[serde(default, deserialize_with = "lenient::text")]
     poster_path: Option<String>,
+    #[serde(default, deserialize_with = "lenient::text")]
     backdrop_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawSeriesResult {
     id: u64,
+    #[serde(default, deserialize_with = "lenient::string")]
+    original_name: String,
+    #[serde(default, deserialize_with = "lenient::string")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     first_air_date: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     overview: String,
+    #[serde(default, deserialize_with = "lenient::text")]
     poster_path: Option<String>,
+    #[serde(default, deserialize_with = "lenient::text")]
     backdrop_path: Option<String>,
 }
 
@@ -217,8 +261,11 @@ struct RawSeriesResult {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct TmdbCollectionRef {
     pub id: u64,
+    #[serde(default, deserialize_with = "lenient::string")]
     pub name: String,
+    #[serde(default, deserialize_with = "lenient::text")]
     pub poster_path: Option<String>,
+    #[serde(default, deserialize_with = "lenient::text")]
     pub backdrop_path: Option<String>,
 }
 
@@ -257,6 +304,74 @@ pub struct TmdbExtras {
     /// The production's own language (`ja`, `en` …), for LisekMovie's
     /// "original language" metadata fallback.
     pub original_language: Option<String>,
+    /// What LisekMovie does not show yet, by kind ([`extended_from`]).
+    pub extended: Vec<(&'static str, serde_json::Value)>,
+}
+
+/// Appended to every details request on top of what is shown today; one
+/// request takes up to 20
+/// (<https://developer.themoviedb.org/docs/append-to-response>).
+const EXTENDED_APPEND: &str = "videos,alternative_titles,recommendations,watch/providers";
+
+/// The kinds of [`extended_from`]; all come with the details request.
+const EXTENDED: &[extended::Capability] = &[
+    extended::free("videos"),
+    extended::free("titles"),
+    extended::free("recommendations"),
+    extended::free("watch_providers"),
+    extended::free("external_links"),
+    extended::free("facts"),
+];
+
+/// What the details answered beyond the fields used today. `rest`: the
+/// answer's other keys. Lists are cut to what a page could show.
+fn extended_from(mut rest: serde_json::Map<String, serde_json::Value>, primary_language: &str) -> Vec<(&'static str, serde_json::Value)> {
+    use serde_json::{Value, json};
+    let mut take = |key: &str| rest.remove(key).unwrap_or(Value::Null);
+    let list = |value: Value, key: &str, max: usize| -> Vec<Value> {
+        let items = value.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+        items.into_iter().take(max).collect()
+    };
+    let pick = |item: &Value, keys: &[&str]| -> Value {
+        keys.iter().filter_map(|k| Some(((*k).to_owned(), item.get(k)?.clone()))).collect::<serde_json::Map<_, _>>().into()
+    };
+    let videos: Vec<Value> = list(take("videos"), "results", 20)
+        .iter()
+        .map(|v| pick(v, &["site", "key", "type", "name", "official", "iso_639_1", "published_at", "size"]))
+        .collect();
+    // Films say `titles`, series `results`.
+    let alternative = take("alternative_titles");
+    let titles: Vec<Value> = ["titles", "results"].iter().flat_map(|k| list(alternative.clone(), k, 40)).collect();
+    let recommendations: Vec<Value> = list(take("recommendations"), "results", 12)
+        .iter()
+        .map(|r| pick(r, &["id", "media_type", "title", "name", "release_date", "first_air_date", "poster_path"]))
+        .collect();
+    // Every country at once would be the largest part of the answer.
+    let home = language_of(primary_language).to_uppercase();
+    let watch = take("watch/providers");
+    let watch: serde_json::Map<String, Value> = [home.as_str(), "PL", "US", "GB", "DE"]
+        .iter()
+        .filter_map(|c| Some(((*c).to_owned(), watch.get("results")?.get(c)?.clone())))
+        .collect();
+    let ids = take("external_ids");
+    let facts: serde_json::Map<String, Value> = [
+        "status", "budget", "revenue", "popularity", "vote_count", "homepage", "production_countries", "spoken_languages",
+        "origin_country", "networks", "created_by", "type", "in_production", "last_air_date", "next_episode_to_air",
+        "last_episode_to_air", "number_of_seasons", "number_of_episodes",
+    ]
+    .iter()
+    .map(|k| ((*k).to_owned(), take(k)))
+    // TMDB writes 0 for a budget it does not know.
+    .filter(|(_, v)| v.as_f64() != Some(0.0))
+    .collect();
+    vec![
+        ("videos", videos.into()),
+        ("titles", titles.into()),
+        ("recommendations", recommendations.into()),
+        ("watch_providers", if watch.is_empty() { Value::Null } else { json!({ "source": "JustWatch", "countries": watch }) }),
+        ("external_links", ids),
+        ("facts", facts.into()),
+    ]
 }
 
 /// Keywords kept per title: TMDB lists dozens for popular films.
@@ -264,22 +379,24 @@ pub const MAX_KEYWORDS: usize = 20;
 
 #[derive(Debug, Default, Deserialize)]
 struct RawNamed {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     name: String,
 }
 
 /// Movies wrap keywords in `keywords`, series in `results`.
 #[derive(Debug, Default, Deserialize)]
 struct RawKeywords {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     keywords: Vec<RawNamed>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     results: Vec<RawNamed>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct RawExternalIds {
+    #[serde(default, deserialize_with = "lenient::text")]
     imdb_id: Option<String>,
+    #[serde(default, deserialize_with = "lenient::int")]
     tvdb_id: Option<u64>,
 }
 
@@ -333,36 +450,52 @@ fn add_extras(fields: &mut serde_json::Value, extras: &TmdbExtras) {
     if let Some(v) = &extras.original_language {
         set("original_language", serde_json::json!(v));
     }
+    for (kind, payload) in &extras.extended {
+        extended::attach(fields, kind, payload.clone());
+    }
 }
 
 #[derive(Debug, Deserialize)]
 struct RawMovieDetails {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     release_date: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     overview: String,
+    #[serde(default, deserialize_with = "lenient::text")]
     poster_path: Option<String>,
+    #[serde(default, deserialize_with = "lenient::text")]
     backdrop_path: Option<String>,
+    #[serde(default, deserialize_with = "lenient::object")]
     belongs_to_collection: Option<TmdbCollectionRef>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::object")]
     release_dates: Option<RawReleaseDates>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::object")]
     credits: Option<RawCredits>,
+    #[serde(default, deserialize_with = "lenient::text")]
     original_title: Option<String>,
+    #[serde(default, deserialize_with = "lenient::text")]
     original_language: Option<String>,
+    #[serde(default, deserialize_with = "lenient::text")]
     tagline: Option<String>,
+    #[serde(default, deserialize_with = "lenient::int")]
     runtime: Option<u32>,
+    #[serde(default, deserialize_with = "lenient::float")]
     vote_average: Option<f64>,
+    #[serde(default, deserialize_with = "lenient::int")]
     vote_count: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     genres: Vec<RawNamed>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     production_companies: Vec<RawNamed>,
+    #[serde(default, deserialize_with = "lenient::text")]
     imdb_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::object")]
     keywords: Option<RawKeywords>,
+    /// Everything not named above.
+    #[serde(flatten)]
+    rest: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Actors billed beyond this are left out (TMDB lists every extra).
@@ -373,76 +506,82 @@ pub const MAX_CREW_PER_ROLE: usize = 4;
 /// `/movie/{id}/credits` (appended as `credits`).
 #[derive(Debug, Default, Deserialize)]
 struct RawCredits {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     cast: Vec<RawCast>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     crew: Vec<RawCrew>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawCast {
     id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     name: String,
+    #[serde(default, deserialize_with = "lenient::text")]
     character: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::whole")]
     order: i32,
+    #[serde(default, deserialize_with = "lenient::text")]
     profile_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawCrew {
     id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     job: String,
+    #[serde(default, deserialize_with = "lenient::text")]
     profile_path: Option<String>,
 }
 
 /// `/tv/{id}/aggregate_credits`: every season's credits folded per person.
 #[derive(Debug, Default, Deserialize)]
 struct RawAggregateCredits {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     cast: Vec<RawAggregateCast>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     crew: Vec<RawAggregateCrew>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawAggregateCast {
     id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::whole")]
     order: i32,
+    #[serde(default, deserialize_with = "lenient::text")]
     profile_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     roles: Vec<RawAggregateRole>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawAggregateRole {
+    #[serde(default, deserialize_with = "lenient::text")]
     character: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::whole")]
     episode_count: u32,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawAggregateCrew {
     id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     name: String,
+    #[serde(default, deserialize_with = "lenient::text")]
     profile_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     jobs: Vec<RawAggregateJob>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawAggregateJob {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     job: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::whole")]
     episode_count: u32,
 }
 
@@ -558,14 +697,19 @@ fn people_from_aggregate(raw: RawAggregateCredits) -> Vec<ProviderPerson> {
 /// `/person/{id}`.
 #[derive(Debug, Deserialize)]
 struct RawPerson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     biography: String,
+    #[serde(default, deserialize_with = "lenient::text")]
     birthday: Option<String>,
+    #[serde(default, deserialize_with = "lenient::text")]
     deathday: Option<String>,
+    #[serde(default, deserialize_with = "lenient::text")]
     place_of_birth: Option<String>,
+    #[serde(default, deserialize_with = "lenient::text")]
     imdb_id: Option<String>,
+    #[serde(default, deserialize_with = "lenient::text")]
     profile_path: Option<String>,
 }
 
@@ -582,93 +726,128 @@ fn tmdb_date(value: Option<String>) -> Option<String> {
 
 #[derive(Debug, Deserialize)]
 struct RawReleaseDates {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     results: Vec<RawCountryReleases>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawCountryReleases {
     iso_3166_1: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     release_dates: Vec<RawRelease>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawRelease {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     certification: String,
     /// 1 premiere, 2 limited theatrical, 3 theatrical, 4 digital,
     /// 5 physical, 6 TV.
-    #[serde(default, rename = "type")]
+    #[serde(rename = "type", default, deserialize_with = "lenient::whole")]
     release_type: u8,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawContentRatings {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     results: Vec<RawContentRating>,
 }
 
 /// `/tv/{id}` with `content_ratings` appended.
 #[derive(Debug, Deserialize)]
 struct RawSeriesDetails {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     first_air_date: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     overview: String,
+    #[serde(default, deserialize_with = "lenient::text")]
     poster_path: Option<String>,
+    #[serde(default, deserialize_with = "lenient::text")]
     backdrop_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::object")]
     content_ratings: Option<RawContentRatings>,
+    #[serde(default, deserialize_with = "lenient::text")]
     original_name: Option<String>,
+    #[serde(default, deserialize_with = "lenient::text")]
     original_language: Option<String>,
+    #[serde(default, deserialize_with = "lenient::text")]
     tagline: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     episode_run_time: Vec<u32>,
+    #[serde(default, deserialize_with = "lenient::float")]
     vote_average: Option<f64>,
+    #[serde(default, deserialize_with = "lenient::int")]
     vote_count: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     genres: Vec<RawNamed>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     production_companies: Vec<RawNamed>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::object")]
     keywords: Option<RawKeywords>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::object")]
     external_ids: Option<RawExternalIds>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     seasons: Vec<RawSeason>,
+    /// Everything not named above.
+    #[serde(flatten)]
+    rest: serde_json::Map<String, serde_json::Value>,
 }
 
 /// `/tv/{id}`'s `seasons`.
 #[derive(Debug, Deserialize)]
 struct RawSeason {
+    #[serde(default, deserialize_with = "lenient::int")]
     season_number: Option<i32>,
+    #[serde(default, deserialize_with = "lenient::text")]
     name: Option<String>,
+    #[serde(default, deserialize_with = "lenient::text")]
     overview: Option<String>,
+    #[serde(default, deserialize_with = "lenient::text")]
     poster_path: Option<String>,
+    #[serde(default, deserialize_with = "lenient::int")]
     episode_count: Option<i32>,
+    #[serde(default, deserialize_with = "lenient::text")]
     air_date: Option<String>,
 }
 
 /// `/tv/{id}/season/{n}`.
 #[derive(Debug, Deserialize)]
 struct RawSeasonDetails {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::text")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "lenient::text")]
+    overview: Option<String>,
+    #[serde(default, deserialize_with = "lenient::text")]
+    poster_path: Option<String>,
+    #[serde(default, deserialize_with = "lenient::text")]
+    air_date: Option<String>,
+    #[serde(default, deserialize_with = "lenient::object")]
+    images: Option<ImagesResponse>,
+    #[serde(default, deserialize_with = "lenient::list")]
     episodes: Vec<RawEpisode>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawEpisode {
+    #[serde(default, deserialize_with = "lenient::int")]
     season_number: Option<i32>,
+    #[serde(default, deserialize_with = "lenient::int")]
     episode_number: Option<i32>,
+    #[serde(default, deserialize_with = "lenient::text")]
     name: Option<String>,
+    #[serde(default, deserialize_with = "lenient::text")]
     overview: Option<String>,
+    #[serde(default, deserialize_with = "lenient::int")]
     runtime: Option<u32>,
+    #[serde(default, deserialize_with = "lenient::float")]
     vote_average: Option<f64>,
+    #[serde(default, deserialize_with = "lenient::int")]
     vote_count: Option<u64>,
+    #[serde(default, deserialize_with = "lenient::text")]
     still_path: Option<String>,
+    #[serde(default, deserialize_with = "lenient::text")]
     air_date: Option<String>,
 }
 
@@ -734,7 +913,7 @@ fn ratings_from(raw: RawContentRatings) -> Vec<(String, String)> {
 #[derive(Debug, Deserialize)]
 struct RawContentRating {
     iso_3166_1: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     rating: String,
 }
 
@@ -834,16 +1013,9 @@ fn add_age_rating(fields: &mut serde_json::Value, certifications: &[(String, Str
     }
 }
 
-static RELEASE_YEAR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(\d{4})-\d{2}-\d{2}$").unwrap());
-
+/// The year of a `YYYY-MM-DD` date; anything else has none.
 fn year_from_release_date(release_date: &str) -> Option<i32> {
-    RELEASE_YEAR
-        .captures(release_date)?
-        .get(1)?
-        .as_str()
-        .parse()
-        .ok()
+    tmdb_date(Some(release_date.to_string()))?.get(..4)?.parse().ok()
 }
 
 impl From<RawMovieResult> for TmdbMovieMatch {
@@ -890,11 +1062,7 @@ impl TmdbClient {
         Self {
             api_key: api_key.into(),
             base_url: base_url.into(),
-            http: reqwest::Client::builder().timeout(REQUEST_TIMEOUT).build().expect(
-                "building the TMDB HTTP client failed — this only happens if the platform's TLS \
-                 backend is broken, which is a startup-time configuration problem, not a normal \
-                 runtime error worth threading a Result through every call site for",
-            ),
+            http: net::client(),
         }
     }
 
@@ -919,7 +1087,7 @@ impl TmdbClient {
     ) -> Result<Option<TmdbMovieMatch>, TmdbError> {
         for candidate in lisek_plugin_api::query_candidates(title) {
             if let Some(found) = self
-                .search_movie_candidate(&candidate, year, primary_language)
+                .search_movie_candidate(&candidate, year, primary_language, title)
                 .await?
             {
                 return Ok(Some(found));
@@ -938,8 +1106,10 @@ impl TmdbClient {
         title: &str,
         year: Option<i32>,
         primary_language: &str,
+        wanted: &str,
     ) -> Result<Option<TmdbMovieMatch>, TmdbError> {
-        let result = self.search_movie_raw(title, year, primary_language).await?;
+        let wanted = (wanted, year);
+        let result = self.search_movie_raw(title, year, primary_language, wanted).await?;
         if result.is_some() || year.is_none() {
             return Ok(result);
         }
@@ -958,42 +1128,32 @@ impl TmdbClient {
             year,
             "year-scoped TMDB search found nothing — retrying without the year"
         );
-        self.search_movie_raw(title, None, primary_language).await
+        self.search_movie_raw(title, None, primary_language, wanted).await
     }
 
+    /// `title`: the query sent; `wanted`: the whole scanned title the
+    /// result has to be ([`matching::best`]).
     async fn search_movie_raw(
         &self,
         title: &str,
         year: Option<i32>,
         primary_language: &str,
+        wanted: (&str, Option<i32>),
     ) -> Result<Option<TmdbMovieMatch>, TmdbError> {
-        let mut query = vec![
-            ("api_key", self.api_key.clone()),
-            ("query", title.to_string()),
-            ("language", primary_language.to_string()),
-        ];
-        if let Some(year) = year {
-            query.push(("year", year.to_string()));
+        let asked = year.map(|y| y.to_string());
+        let mut params = vec![("query", title), ("language", primary_language)];
+        if let Some(year) = asked.as_deref() {
+            params.push(("year", year));
         }
-
-        let response = self
-            .http
-            .get(format!("{}/search/movie", self.base_url))
-            .query(&query)
-            .send()
-            .await?;
-
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(TmdbError::Unauthorized);
-        }
-        let response = response.error_for_status()?;
-
-        let body: SearchResponse<RawMovieResult> = response
-            .json()
-            .await
-            .map_err(|err| TmdbError::UnexpectedResponse(err.to_string()))?;
-
-        Ok(body.results.into_iter().next().map(Into::into))
+        let mut found: SearchResponse<RawMovieResult> = self.get_json("/search/movie", &params).await?;
+        found.results.retain(|r| !r.title.is_empty());
+        let known: Vec<_> = found
+            .results
+            .iter()
+            .map(|r| (vec![r.title.as_str(), r.original_title.as_str()], year_from_release_date(&r.release_date)))
+            .collect();
+        let best = matching::best(wanted.0, wanted.1, title, &known);
+        Ok(best.and_then(|i| found.results.into_iter().nth(i)).map(Into::into))
     }
 
     /// Searches TMDB for a TV series by title, across the same
@@ -1010,7 +1170,7 @@ impl TmdbClient {
         primary_language: &str,
     ) -> Result<Option<TmdbSeriesMatch>, TmdbError> {
         for candidate in lisek_plugin_api::query_candidates(title) {
-            if let Some(found) = self.search_series_raw(&candidate, primary_language).await? {
+            if let Some(found) = self.search_series_raw(&candidate, primary_language, title).await? {
                 return Ok(Some(found));
             }
         }
@@ -1021,29 +1181,18 @@ impl TmdbClient {
         &self,
         title: &str,
         primary_language: &str,
+        wanted: &str,
     ) -> Result<Option<TmdbSeriesMatch>, TmdbError> {
-        let response = self
-            .http
-            .get(format!("{}/search/tv", self.base_url))
-            .query(&[
-                ("api_key", self.api_key.as_str()),
-                ("query", title),
-                ("language", primary_language),
-            ])
-            .send()
-            .await?;
-
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(TmdbError::Unauthorized);
-        }
-        let response = response.error_for_status()?;
-
-        let body: SearchResponse<RawSeriesResult> = response
-            .json()
-            .await
-            .map_err(|err| TmdbError::UnexpectedResponse(err.to_string()))?;
-
-        Ok(body.results.into_iter().next().map(Into::into))
+        let params = [("query", title), ("language", primary_language)];
+        let mut found: SearchResponse<RawSeriesResult> = self.get_json("/search/tv", &params).await?;
+        found.results.retain(|r| !r.name.is_empty());
+        let known: Vec<_> = found
+            .results
+            .iter()
+            .map(|r| (vec![r.name.as_str(), r.original_name.as_str()], year_from_release_date(&r.first_air_date)))
+            .collect();
+        let best = matching::best(wanted, None, title, &known);
+        Ok(best.and_then(|i| found.results.into_iter().nth(i)).map(Into::into))
     }
 
     /// Fetches every poster/backdrop TMDB has cataloged for one movie and
@@ -1078,12 +1227,15 @@ impl TmdbClient {
         tmdb_id: u64,
         primary_language: &str,
     ) -> Result<TmdbMovieDetails, TmdbError> {
+        let append = format!("release_dates,credits,keywords,external_ids,{EXTENDED_APPEND}");
+        let videos = image_languages(primary_language);
         let body: RawMovieDetails = self
             .get_json(
                 &format!("/movie/{tmdb_id}"),
                 &[
                     ("language", primary_language),
-                    ("append_to_response", "release_dates,credits,keywords"),
+                    ("append_to_response", append.as_str()),
+                    ("include_video_language", videos.as_str()),
                 ],
             )
             .await?;
@@ -1098,6 +1250,7 @@ impl TmdbClient {
             imdb_id: imdb_title_id(body.imdb_id),
             tvdb_id: None,
             original_language: blank_to_none(body.original_language),
+            extended: extended_from(body.rest, primary_language),
         };
         Ok(TmdbMovieDetails {
             extras,
@@ -1128,13 +1281,77 @@ impl TmdbClient {
         season: i32,
         primary_language: &str,
     ) -> Result<Vec<ProviderEpisode>, TmdbError> {
-        let body: RawSeasonDetails = self
+        Ok(self.season(tmdb_id, season, primary_language).await?.episodes)
+    }
+
+    /// The same request with the season's posters appended (`images`), so
+    /// the poster is chosen by language and votes like every other picture,
+    /// at no extra request.
+    pub async fn season(
+        &self,
+        tmdb_id: u64,
+        season: i32,
+        primary_language: &str,
+    ) -> Result<ProviderSeasonDetails, TmdbError> {
+        let languages = image_languages(primary_language);
+        let mut body: RawSeasonDetails = self
             .get_json(
                 &format!("/tv/{tmdb_id}/season/{season}"),
-                &[("language", primary_language)],
+                &[
+                    ("language", primary_language),
+                    ("append_to_response", "images"),
+                    ("include_image_language", languages.as_str()),
+                ],
             )
             .await?;
-        Ok(episodes_from(body, season))
+        let images = body.images.take().unwrap_or_default();
+        let poster = pick_best_image(&images.posters, language_of(primary_language))
+            .map(|image| image.file_path.clone())
+            .or(body.poster_path.take());
+        let details = ProviderSeason {
+            number: season,
+            name: blank_to_none(body.name.take()),
+            overview: blank_to_none(body.overview.take()),
+            poster_url: poster.as_deref().map(|p| image_url(p, "w500")),
+            episode_count: i32::try_from(body.episodes.len()).ok().filter(|n| *n > 0),
+            air_year: body.air_date.as_deref().and_then(year_from_release_date),
+        };
+        Ok(ProviderSeasonDetails {
+            season: Some(details),
+            episodes: episodes_from(body, season),
+        })
+    }
+
+    /// `/tv/{id}/season/{n}/images`: every poster of a season, in the order
+    /// the server would choose them: the language asked for, English, no
+    /// text, the rest; more votes first within each.
+    pub async fn season_posters(
+        &self,
+        tmdb_id: u64,
+        season: i32,
+        primary_language: &str,
+    ) -> Result<Vec<ProviderImage>, TmdbError> {
+        let body: ImagesResponse = self.get_json(&format!("/tv/{tmdb_id}/season/{season}/images"), &[]).await?;
+        let wanted = language_of(primary_language);
+        let rank = |image: &RawImage| match image.language() {
+            Some(l) if l == wanted => 0,
+            Some("en") => 1,
+            None => 2,
+            _ => 3,
+        };
+        let mut posters = body.posters;
+        posters.sort_by(|a, b| rank(a).cmp(&rank(b)).then(b.votes().total_cmp(&a.votes())));
+        Ok(posters
+            .into_iter()
+            .map(|p| ProviderImage {
+                url: image_url(&p.file_path, "original"),
+                preview_url: Some(image_url(&p.file_path, "w185")),
+                language: p.language().map(str::to_string),
+                score: p.vote_average,
+                width: p.width,
+                height: p.height,
+            })
+            .collect())
     }
 
     /// `/person/{id}` in `primary_language`; an empty biography is read
@@ -1183,12 +1400,15 @@ impl TmdbClient {
         tmdb_id: u64,
         primary_language: &str,
     ) -> Result<TmdbSeriesDetails, TmdbError> {
+        let append = format!("content_ratings,keywords,external_ids,{EXTENDED_APPEND}");
+        let videos = image_languages(primary_language);
         let body: RawSeriesDetails = self
             .get_json(
                 &format!("/tv/{tmdb_id}"),
                 &[
                     ("language", primary_language),
-                    ("append_to_response", "content_ratings,keywords,external_ids"),
+                    ("append_to_response", append.as_str()),
+                    ("include_video_language", videos.as_str()),
                 ],
             )
             .await?;
@@ -1204,6 +1424,7 @@ impl TmdbClient {
             imdb_id: imdb_title_id(ids.imdb_id),
             tvdb_id: ids.tvdb_id.filter(|id| *id > 0),
             original_language: blank_to_none(body.original_language),
+            extended: extended_from(body.rest, primary_language),
         };
         Ok(TmdbSeriesDetails {
             extras,
@@ -1278,30 +1499,24 @@ impl TmdbClient {
         Ok(results.first().map(|f| f.id))
     }
 
+    /// One GET. A v4 read access token (a JWT) goes into the
+    /// `Authorization` header; a v3 key has no other place than the query
+    /// (<https://developer.themoviedb.org/docs/authentication-application>).
     async fn get_json<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
         params: &[(&str, &str)],
     ) -> Result<T, TmdbError> {
-        let mut query = vec![("api_key", self.api_key.as_str())];
-        query.extend_from_slice(params);
-        let response = self
-            .http
-            .get(format!("{}{path}", self.base_url))
-            .query(&query)
-            .send()
-            .await?;
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(TmdbError::Unauthorized);
+        let mut request = self.http.get(format!("{}{path}", self.base_url)).query(params);
+        request = if self.api_key.starts_with("eyJ") && self.api_key.matches('.').count() == 2 {
+            request.bearer_auth(&self.api_key)
+        } else {
+            request.query(&[("api_key", self.api_key.as_str())])
+        };
+        match net::check(request.send().await?)? {
+            Some(response) => Ok(net::json(response).await?),
+            None => Err(TmdbError::NotFound),
         }
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Err(TmdbError::NotFound);
-        }
-        response
-            .error_for_status()?
-            .json()
-            .await
-            .map_err(|err| TmdbError::UnexpectedResponse(err.to_string()))
     }
 
     async fn fetch_images(
@@ -1309,22 +1524,7 @@ impl TmdbClient {
         path: &str,
         primary_language: &str,
     ) -> Result<TmdbImages, TmdbError> {
-        let response = self
-            .http
-            .get(format!("{}{path}", self.base_url))
-            .query(&[("api_key", self.api_key.as_str())])
-            .send()
-            .await?;
-
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(TmdbError::Unauthorized);
-        }
-        let response = response.error_for_status()?;
-
-        let body: ImagesResponse = response
-            .json()
-            .await
-            .map_err(|err| TmdbError::UnexpectedResponse(err.to_string()))?;
+        let body: ImagesResponse = self.get_json(path, &[]).await?;
 
         // Only PNG logos are considered: TMDB's `logos` array can also
         // contain SVG entries, and this app serves whatever bytes it
@@ -1419,8 +1619,7 @@ fn thumb(path: Option<&str>) -> Option<String> {
 /// key `provider_config` has stored for `"tmdb"` — see that crate's own
 /// doc comment for the compile-time-extension architecture this fits into.
 pub struct TmdbProvider {
-    api_key: String,
-    base_url: String,
+    client: TmdbClient,
 }
 
 impl TmdbProvider {
@@ -1431,13 +1630,13 @@ impl TmdbProvider {
     /// Tests point the provider at a mock server.
     pub fn with_base_url(api_key: impl Into<String>, base_url: impl Into<String>) -> Self {
         Self {
-            api_key: api_key.into(),
-            base_url: base_url.into(),
+            client: TmdbClient::with_base_url(api_key, base_url),
         }
     }
 
-    fn client(&self) -> TmdbClient {
-        TmdbClient::with_base_url(self.api_key.clone(), self.base_url.clone())
+    /// One client for the provider's life: its connections are reused.
+    fn client(&self) -> &TmdbClient {
+        &self.client
     }
 }
 
@@ -1543,7 +1742,7 @@ impl MetadataProvider for TmdbProvider {
                 Vec::new()
             }
         };
-        let people = series_people_or_none(&client, m.tmdb_id, query.title).await;
+        let people = series_people_or_none(client, m.tmdb_id, query.title).await;
         Ok(Some(ProviderMatch {
             poster_url: poster_path.as_deref().map(|p| image_url(p, "w500")),
             backdrop_url: backdrop_path.as_deref().map(|p| image_url(p, "w1280")),
@@ -1637,7 +1836,7 @@ impl MetadataProvider for TmdbProvider {
                 add_age_rating(&mut fields, &details.ratings);
                 add_extras(&mut fields, &details.extras);
                 let images = client.series_images(tmdb_id, primary_language).await;
-                let people = series_people_or_none(&client, tmdb_id, &details.title).await;
+                let people = series_people_or_none(client, tmdb_id, &details.title).await;
                 let seasons = details.seasons.clone();
                 (fields, details.title, images, details.poster_path, details.backdrop_path, people, seasons)
             }
@@ -1692,6 +1891,49 @@ impl MetadataProvider for TmdbProvider {
         }
     }
 
+    async fn season_details(
+        &self,
+        series_id: &str,
+        season: i32,
+        primary_language: &str,
+    ) -> Result<ProviderSeasonDetails, ProviderError> {
+        let Some(tmdb_id) = parse_tmdb_id(series_id) else {
+            return Ok(ProviderSeasonDetails::default());
+        };
+        match self.client().season(tmdb_id, season, primary_language).await {
+            Ok(details) => Ok(details),
+            Err(TmdbError::NotFound) => Ok(ProviderSeasonDetails::default()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    async fn season_posters(
+        &self,
+        series_id: &str,
+        season: i32,
+        primary_language: &str,
+    ) -> Result<Vec<ProviderImage>, ProviderError> {
+        let Some(tmdb_id) = parse_tmdb_id(series_id) else {
+            return Ok(Vec::new());
+        };
+        match self.client().season_posters(tmdb_id, season, primary_language).await {
+            Ok(posters) => Ok(posters),
+            Err(TmdbError::NotFound) => Ok(Vec::new()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn capabilities(&self) -> &'static [extended::Capability] {
+        EXTENDED
+    }
+
+    /// `/authentication`: checks the key and nothing else
+    /// (<https://developer.themoviedb.org/reference/authentication-validate-key>).
+    async fn check(&self) -> Result<(), ProviderError> {
+        let _: serde_json::Value = self.client().get_json("/authentication", &[]).await?;
+        Ok(())
+    }
+
     async fn person(
         &self,
         provider_id: &str,
@@ -1726,7 +1968,7 @@ async fn series_people_or_none(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{method, path, query_param};
+    use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
@@ -2014,12 +2256,16 @@ mod tests {
             RawImage {
                 file_path: "/en.jpg".to_string(),
                 iso_639_1: Some("en".to_string()),
-                vote_average: 9.0,
+                vote_average: Some(9.0),
+                width: None,
+                height: None,
             },
             RawImage {
                 file_path: "/pl.jpg".to_string(),
                 iso_639_1: Some("pl".to_string()),
-                vote_average: 1.0,
+                vote_average: Some(1.0),
+                width: None,
+                height: None,
             },
         ];
 
@@ -2033,12 +2279,16 @@ mod tests {
             RawImage {
                 file_path: "/fr.jpg".to_string(),
                 iso_639_1: Some("fr".to_string()),
-                vote_average: 9.0,
+                vote_average: Some(9.0),
+                width: None,
+                height: None,
             },
             RawImage {
                 file_path: "/en.jpg".to_string(),
                 iso_639_1: Some("en".to_string()),
-                vote_average: 1.0,
+                vote_average: Some(1.0),
+                width: None,
+                height: None,
             },
         ];
 
@@ -2052,12 +2302,16 @@ mod tests {
             RawImage {
                 file_path: "/fr.jpg".to_string(),
                 iso_639_1: Some("fr".to_string()),
-                vote_average: 9.0,
+                vote_average: Some(9.0),
+                width: None,
+                height: None,
             },
             RawImage {
                 file_path: "/untagged.jpg".to_string(),
                 iso_639_1: None,
-                vote_average: 1.0,
+                vote_average: Some(1.0),
+                width: None,
+                height: None,
             },
         ];
 
@@ -2070,7 +2324,9 @@ mod tests {
         let images = vec![RawImage {
             file_path: "/fr.jpg".to_string(),
             iso_639_1: Some("fr".to_string()),
-            vote_average: 9.0,
+            vote_average: Some(9.0),
+            width: None,
+            height: None,
         }];
 
         let best = pick_best_image(&images, "pl").unwrap();
@@ -2088,12 +2344,16 @@ mod tests {
             RawImage {
                 file_path: "/pl-low.jpg".to_string(),
                 iso_639_1: Some("pl".to_string()),
-                vote_average: 2.0,
+                vote_average: Some(2.0),
+                width: None,
+                height: None,
             },
             RawImage {
                 file_path: "/pl-high.jpg".to_string(),
                 iso_639_1: Some("pl".to_string()),
-                vote_average: 8.0,
+                vote_average: Some(8.0),
+                width: None,
+                height: None,
             },
         ];
 
@@ -2266,7 +2526,7 @@ mod tests {
             .and(path("/movie/11"))
             .and(query_param("api_key", "test-key"))
             .and(query_param("language", "pl"))
-            .and(query_param("append_to_response", "release_dates,credits,keywords"))
+            .and(query_param("append_to_response", "release_dates,credits,keywords,external_ids,videos,alternative_titles,recommendations,watch/providers"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": 11,
                 "belongs_to_collection": {
@@ -2651,7 +2911,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/movie/11"))
-            .and(query_param("append_to_response", "release_dates,credits,keywords"))
+            .and(query_param("append_to_response", "release_dates,credits,keywords,external_ids,videos,alternative_titles,recommendations,watch/providers"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "title": "Gwiezdne wojny", "release_date": "1977-05-25", "overview": "Dawno temu...",
                 "poster_path": "/p.jpg", "backdrop_path": "/b.jpg",
@@ -2669,7 +2929,7 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/tv/34"))
-            .and(query_param("append_to_response", "content_ratings,keywords,external_ids"))
+            .and(query_param("append_to_response", "content_ratings,keywords,external_ids,videos,alternative_titles,recommendations,watch/providers"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "name": "Inazuma Eleven", "first_air_date": "2008-10-05", "overview": "Piłka",
                 "poster_path": "/ie.jpg",
@@ -2767,7 +3027,7 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/tv/1396"))
-            .and(query_param("append_to_response", "content_ratings,keywords,external_ids"))
+            .and(query_param("append_to_response", "content_ratings,keywords,external_ids,videos,alternative_titles,recommendations,watch/providers"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "name": "Breaking Bad",
                 "original_name": "Breaking Bad",
@@ -2828,5 +3088,180 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// Docs: <https://developer.themoviedb.org/reference/tv-season-details>
+    /// with `append_to_response=images`; the picture fields as in
+    /// <https://developer.themoviedb.org/reference/tv-season-images>.
+    fn season_body(n: i32, posters: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "season_number": n, "name": format!("Sezon {n}"), "overview": "", "air_date": "2008-01-20",
+            "poster_path": format!("/default{n}.jpg"),
+            "episodes": [{"season_number": n, "episode_number": 1, "name": "Pilot", "runtime": "58",
+                          "vote_average": 8.1, "vote_count": 10, "still_path": "/still.jpg", "air_date": "2008-01-20"}],
+            "images": {"posters": posters}
+        })
+    }
+
+    #[tokio::test]
+    async fn every_season_gets_its_own_poster_by_language_and_votes() {
+        let server = MockServer::start().await;
+        let poster = |path: &str, lang: Option<&str>, votes: f64| {
+            serde_json::json!({"file_path": path, "iso_639_1": lang, "vote_average": votes, "vote_count": 3, "width": 1000, "height": 1500})
+        };
+        let seasons = [
+            (1, serde_json::json!([poster("/en1.jpg", Some("en"), 9.0), poster("/pl1.jpg", Some("pl"), 1.0), poster("/pl1b.jpg", Some("pl"), 5.0)])),
+            (2, serde_json::json!([poster("/blank2.jpg", None, 9.0), poster("/en2.jpg", Some("en"), 1.0)])),
+            (3, serde_json::json!([])),
+        ];
+        for (n, posters) in seasons {
+            Mock::given(method("GET"))
+                .and(path(format!("/tv/1396/season/{n}")))
+                .and(query_param("append_to_response", "images"))
+                .and(query_param("include_image_language", "pl,en,null"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(season_body(n, posters)))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/tv/1396/season/9"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let provider = TmdbProvider::with_base_url("k", server.uri());
+        for (n, wanted) in [(1, "/pl1b.jpg"), (2, "/en2.jpg"), (3, "/default3.jpg")] {
+            let details = provider.season_details("1396", n, "pl-PL").await.unwrap();
+            let season = details.season.unwrap();
+            assert_eq!(season.poster_url.unwrap(), format!("https://image.tmdb.org/t/p/w500{wanted}"));
+            assert_eq!((season.number, season.air_year, season.episode_count), (n, Some(2008), Some(1)));
+            // A runtime written as text is read too.
+            assert_eq!(details.episodes[0].runtime_minutes, Some(58));
+        }
+        assert_eq!(provider.season_details("1396", 9, "pl").await.unwrap(), ProviderSeasonDetails::default());
+        assert_eq!(provider.season_details("x", 1, "pl").await.unwrap(), ProviderSeasonDetails::default());
+    }
+
+    #[tokio::test]
+    async fn the_poster_choice_lists_the_servers_order() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/tv/7/season/1/images"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": 7, "posters": [
+                {"file_path": "/de.jpg", "iso_639_1": "de", "vote_average": 9.0},
+                {"file_path": "/none.jpg", "iso_639_1": null, "vote_average": 9.0},
+                {"file_path": "/en.jpg", "iso_639_1": "en", "vote_average": 2.0},
+                {"file_path": "/pl.jpg", "iso_639_1": "pl", "vote_average": 0.0, "width": 2000, "height": 3000},
+                {"iso_639_1": "pl"}
+            ]})))
+            .mount(&server)
+            .await;
+        let found = TmdbProvider::with_base_url("k", server.uri()).season_posters("7", 1, "pl").await.unwrap();
+        let order: Vec<&str> = found.iter().map(|p| p.url.rsplit('/').next().unwrap()).collect();
+        assert_eq!(order, ["pl.jpg", "en.jpg", "none.jpg", "de.jpg"], "the entry without a file is skipped");
+        assert_eq!((found[0].width, found[0].language.as_deref()), (Some(2000), Some("pl")));
+        assert_eq!(found[0].preview_url.as_deref(), Some("https://image.tmdb.org/t/p/w185/pl.jpg"));
+    }
+
+    /// BUG-W008: `reqwest::Error` prints the whole address, key included.
+    #[tokio::test]
+    async fn the_key_never_appears_in_an_error() {
+        let provider = TmdbProvider::with_base_url("SECRETKEY123", "http://127.0.0.1:9");
+        let err = provider.search(MediaKind::Movie, "x", None, "pl").await.unwrap_err();
+        assert!(!format!("{err} {err:?}").contains("SECRETKEY123"), "{err:?}");
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(500)).mount(&server).await;
+        let err = TmdbProvider::with_base_url("SECRETKEY123", server.uri()).check().await.unwrap_err();
+        assert!(!format!("{err} {err:?}").contains("SECRETKEY123"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_read_access_token_goes_into_the_header_and_429_keeps_retry_after() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/authentication"))
+            .and(header("Authorization", "Bearer eyJa.b.c"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success": true})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/search/tv"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "7"))
+            .mount(&server)
+            .await;
+        let provider = TmdbProvider::with_base_url("eyJa.b.c", server.uri());
+        provider.check().await.unwrap();
+        let err = provider.find_series(&SeriesQuery { title: "x" }, "pl").await.unwrap_err();
+        assert!(matches!(err, ProviderError::RateLimited { retry_after: Some(d) } if d == Duration::from_secs(7)), "{err:?}");
+        let sent = server.received_requests().await.unwrap();
+        assert!(sent.iter().all(|r| !r.url.as_str().contains("eyJ")), "the token is not in any address");
+    }
+
+    /// BUG-W005: the two-word fallback used to take whatever came first.
+    #[tokio::test]
+    async fn a_loose_search_does_not_take_a_stranger() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search/tv"))
+            .and(query_param("query", "the last"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": [
+                {"id": 1, "name": "The Last of Us", "original_name": "The Last of Us"}
+            ]})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/search/tv"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": []})))
+            .mount(&server)
+            .await;
+        let client = TmdbClient::with_base_url("k", server.uri());
+        assert_eq!(client.search_series("The Last Holiday Family Videos", "pl").await.unwrap(), None);
+        assert!(client.search_series("The Last of Us Extended", "pl").await.unwrap().is_some());
+    }
+
+    /// One broken entry must not cost the whole answer.
+    #[tokio::test]
+    async fn broken_entries_are_skipped() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search/movie"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": [
+                {"id": "broken"}, null, {"id": 5}, {"id": 603, "title": "Matrix", "release_date": null, "overview": null}
+            ]})))
+            .mount(&server)
+            .await;
+        let client = TmdbClient::with_base_url("k", server.uri());
+        assert_eq!(client.search_movie("Matrix", None, "pl").await.unwrap().map(|m| m.tmdb_id), Some(603));
+    }
+
+    /// Shapes: <https://developer.themoviedb.org/reference/movie-details>,
+    /// `movie-videos`, `movie-watch-providers`, `movie-alternative-titles`.
+    #[tokio::test]
+    async fn the_extra_data_comes_in_the_details_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/movie/603"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "title": "Matrix", "release_date": "1999-03-30", "overview": "x", "imdb_id": "tt0133093",
+                "status": "Released", "budget": 63000000, "revenue": 0, "homepage": "",
+                "videos": { "results": [{ "site": "YouTube", "key": "abc", "type": "Trailer", "name": "T", "id": "secret-free" }] },
+                "alternative_titles": { "titles": [{ "iso_3166_1": "PL", "title": "Matrix" }] },
+                "watch/providers": { "results": { "PL": { "link": "https://x" }, "BR": { "link": "https://y" } } },
+                "recommendations": { "results": [{ "id": 604, "title": "Reaktywacja", "overview": "long" }] },
+                "external_ids": { "imdb_id": "tt0133093", "facebook_id": "TheMatrix" }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = TmdbProvider::with_base_url("k", server.uri());
+        let mut found = provider.lookup(MediaKind::Movie, "603", "pl").await.unwrap().unwrap();
+        let extra: std::collections::BTreeMap<_, _> = extended::take(&mut found.fields).into_iter().collect();
+        assert_eq!(extra["videos"][0], serde_json::json!({ "site": "YouTube", "key": "abc", "type": "Trailer", "name": "T" }));
+        assert_eq!(extra["facts"], serde_json::json!({ "status": "Released", "budget": 63000000 }));
+        assert_eq!(extra["watch_providers"]["countries"].as_object().unwrap().len(), 1, "only the countries kept");
+        assert_eq!(extra["recommendations"][0], serde_json::json!({ "id": 604, "title": "Reaktywacja" }));
+        assert!(extra.keys().all(|k| EXTENDED.iter().any(|c| c.kind == k)));
+        assert_eq!(found.fields["imdb_id"], "tt0133093");
+        assert!(found.fields.get(extended::KEY).is_none());
     }
 }

@@ -1,0 +1,20 @@
+# cargo-deny (Faza 49, DEP-003): `cargo deny check licenses sources bans`.
+# The same rules as in LisekMovie-app. Advisories: `cargo audit`.
+
+[licenses]
+# Permissive licences only; the project is MIT.
+allow = [
+    "MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC",
+    "Unicode-3.0", "Zlib", "CC0-1.0", "BSL-1.0", "CDLA-Permissive-2.0", "0BSD", "Unlicense",
+]
+confidence-threshold = 0.8
+
+[bans]
+# Two versions of a crate cost build time, not safety.
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+# Everything from crates.io; lisek-plugin-api is a local path.
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -14,15 +14,19 @@
 //! response gets mapped onto [`TmdbMovieMatch`]/[`TmdbSeriesMatch`] and
 //! then onto [`lisek_plugin_api::ProviderMatch`].
 
-#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    warn(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use std::time::Duration;
 
 use async_trait::async_trait;
 use lisek_plugin_api::{
-    DirectId, MediaKind, MetadataProvider, MovieQuery, PersonRole, ProviderCandidate, ProviderEpisode,
-    ProviderError, ProviderImage, ProviderMatch, ProviderPerson, ProviderPersonDetails, ProviderSeason,
-    ProviderSeasonDetails, SeriesQuery, extended, lenient, matching, net,
+    DirectId, MediaKind, MetadataProvider, MovieQuery, PersonRole, ProviderCandidate,
+    ProviderEpisode, ProviderError, ProviderImage, ProviderMatch, ProviderPerson,
+    ProviderPersonDetails, ProviderSeason, ProviderSeasonDetails, SeriesQuery, extended, lenient,
+    matching, net,
 };
 use serde::Deserialize;
 use thiserror::Error;
@@ -144,7 +148,9 @@ impl RawImage {
     }
 
     fn language(&self) -> Option<&str> {
-        self.iso_639_1.as_deref().filter(|l| !l.is_empty() && *l != "xx")
+        self.iso_639_1
+            .as_deref()
+            .filter(|l| !l.is_empty() && *l != "xx")
     }
 }
 
@@ -197,9 +203,8 @@ fn pick_best_image<'a>(images: &'a [RawImage], primary_language: &str) -> Option
             .filter(|image| image.language().is_none())
             .max_by(|a, b| a.votes().total_cmp(&b.votes()))
     };
-    let best_overall = || -> Option<&'a RawImage> {
-        images.iter().max_by(|a, b| a.votes().total_cmp(&b.votes()))
-    };
+    let best_overall =
+        || -> Option<&'a RawImage> { images.iter().max_by(|a, b| a.votes().total_cmp(&b.votes())) };
 
     let primary_language = language_of(primary_language);
     best_in(primary_language)
@@ -210,7 +215,10 @@ fn pick_best_image<'a>(images: &'a [RawImage], primary_language: &str) -> Option
 
 /// `pl` out of `pl-PL`: TMDB tags pictures with two letters.
 fn language_of(primary_language: &str) -> &str {
-    primary_language.split(['-', '_']).next().unwrap_or(primary_language)
+    primary_language
+        .split(['-', '_'])
+        .next()
+        .unwrap_or(primary_language)
 }
 
 /// `include_image_language`: the language asked for, English and pictures
@@ -325,26 +333,66 @@ const EXTENDED: &[extended::Capability] = &[
 
 /// What the details answered beyond the fields used today. `rest`: the
 /// answer's other keys. Lists are cut to what a page could show.
-fn extended_from(mut rest: serde_json::Map<String, serde_json::Value>, primary_language: &str) -> Vec<(&'static str, serde_json::Value)> {
+fn extended_from(
+    mut rest: serde_json::Map<String, serde_json::Value>,
+    primary_language: &str,
+) -> Vec<(&'static str, serde_json::Value)> {
     use serde_json::{Value, json};
     let mut take = |key: &str| rest.remove(key).unwrap_or(Value::Null);
     let list = |value: Value, key: &str, max: usize| -> Vec<Value> {
-        let items = value.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+        let items = value
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         items.into_iter().take(max).collect()
     };
     let pick = |item: &Value, keys: &[&str]| -> Value {
-        keys.iter().filter_map(|k| Some(((*k).to_owned(), item.get(k)?.clone()))).collect::<serde_json::Map<_, _>>().into()
+        keys.iter()
+            .filter_map(|k| Some(((*k).to_owned(), item.get(k)?.clone())))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
     };
     let videos: Vec<Value> = list(take("videos"), "results", 20)
         .iter()
-        .map(|v| pick(v, &["site", "key", "type", "name", "official", "iso_639_1", "published_at", "size"]))
+        .map(|v| {
+            pick(
+                v,
+                &[
+                    "site",
+                    "key",
+                    "type",
+                    "name",
+                    "official",
+                    "iso_639_1",
+                    "published_at",
+                    "size",
+                ],
+            )
+        })
         .collect();
     // Films say `titles`, series `results`.
     let alternative = take("alternative_titles");
-    let titles: Vec<Value> = ["titles", "results"].iter().flat_map(|k| list(alternative.clone(), k, 40)).collect();
+    let titles: Vec<Value> = ["titles", "results"]
+        .iter()
+        .flat_map(|k| list(alternative.clone(), k, 40))
+        .collect();
     let recommendations: Vec<Value> = list(take("recommendations"), "results", 12)
         .iter()
-        .map(|r| pick(r, &["id", "media_type", "title", "name", "release_date", "first_air_date", "poster_path"]))
+        .map(|r| {
+            pick(
+                r,
+                &[
+                    "id",
+                    "media_type",
+                    "title",
+                    "name",
+                    "release_date",
+                    "first_air_date",
+                    "poster_path",
+                ],
+            )
+        })
         .collect();
     // Every country at once would be the largest part of the answer.
     let home = language_of(primary_language).to_uppercase();
@@ -355,9 +403,24 @@ fn extended_from(mut rest: serde_json::Map<String, serde_json::Value>, primary_l
         .collect();
     let ids = take("external_ids");
     let facts: serde_json::Map<String, Value> = [
-        "status", "budget", "revenue", "popularity", "vote_count", "homepage", "production_countries", "spoken_languages",
-        "origin_country", "networks", "created_by", "type", "in_production", "last_air_date", "next_episode_to_air",
-        "last_episode_to_air", "number_of_seasons", "number_of_episodes",
+        "status",
+        "budget",
+        "revenue",
+        "popularity",
+        "vote_count",
+        "homepage",
+        "production_countries",
+        "spoken_languages",
+        "origin_country",
+        "networks",
+        "created_by",
+        "type",
+        "in_production",
+        "last_air_date",
+        "next_episode_to_air",
+        "last_episode_to_air",
+        "number_of_seasons",
+        "number_of_episodes",
     ]
     .iter()
     .map(|k| ((*k).to_owned(), take(k)))
@@ -368,7 +431,14 @@ fn extended_from(mut rest: serde_json::Map<String, serde_json::Value>, primary_l
         ("videos", videos.into()),
         ("titles", titles.into()),
         ("recommendations", recommendations.into()),
-        ("watch_providers", if watch.is_empty() { Value::Null } else { json!({ "source": "JustWatch", "countries": watch }) }),
+        (
+            "watch_providers",
+            if watch.is_empty() {
+                Value::Null
+            } else {
+                json!({ "source": "JustWatch", "countries": watch })
+            },
+        ),
         ("external_links", ids),
         ("facts", facts.into()),
     ]
@@ -418,7 +488,8 @@ fn rating_from(vote_average: Option<f64>, vote_count: Option<u64>) -> Option<f64
 /// An IMDb title id (`tt0322259`); anything else is dropped.
 fn imdb_title_id(value: Option<String>) -> Option<String> {
     let id = blank_to_none(value)?;
-    (id.starts_with("tt") && id.len() > 2 && id[2..].chars().all(|c| c.is_ascii_digit())).then_some(id)
+    (id.starts_with("tt") && id.len() > 2 && id[2..].chars().all(|c| c.is_ascii_digit()))
+        .then_some(id)
 }
 
 /// `fields.original_title`, `tagline`, `runtime_minutes`, `rating`,
@@ -595,7 +666,9 @@ fn crew_role(job: &str) -> Option<PersonRole> {
 }
 
 fn blank_to_none(value: Option<String>) -> Option<String> {
-    value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 /// Credits in the order TMDB bills them: the first [`MAX_ACTORS`] actors,
@@ -720,7 +793,10 @@ fn tmdb_date(value: Option<String>) -> Option<String> {
     let shaped = value.len() == 10
         && bytes[4] == b'-'
         && bytes[7] == b'-'
-        && value.chars().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit());
+        && value
+            .chars()
+            .enumerate()
+            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit());
     shaped.then_some(value)
 }
 
@@ -978,7 +1054,10 @@ pub fn age_from_certification(country: &str, certification: &str) -> Option<i32>
             .skip_while(|c| !c.is_ascii_digit())
             .take_while(|c| c.is_ascii_digit())
             .collect();
-        digits.parse::<i32>().ok().filter(|age| (0..=21).contains(age))
+        digits
+            .parse::<i32>()
+            .ok()
+            .filter(|age| (0..=21).contains(age))
     })
 }
 
@@ -986,7 +1065,8 @@ pub fn age_from_certification(country: &str, certification: &str) -> Option<i32>
 /// [`RATING_COUNTRIES`] with a usable certification, then any other.
 pub fn pick_age_rating(certifications: &[(String, String)]) -> Option<(i32, String, String)> {
     let rated = |country: &str, cert: &str| {
-        age_from_certification(country, cert).map(|age| (age, cert.to_string(), country.to_string()))
+        age_from_certification(country, cert)
+            .map(|age| (age, cert.to_string(), country.to_string()))
     };
     RATING_COUNTRIES
         .iter()
@@ -999,7 +1079,9 @@ pub fn pick_age_rating(certifications: &[(String, String)]) -> Option<(i32, Stri
         .or_else(|| {
             let mut others: Vec<&(String, String)> = certifications.iter().collect();
             others.sort();
-            others.into_iter().find_map(|(country, cert)| rated(country, cert))
+            others
+                .into_iter()
+                .find_map(|(country, cert)| rated(country, cert))
         })
 }
 
@@ -1015,7 +1097,10 @@ fn add_age_rating(fields: &mut serde_json::Value, certifications: &[(String, Str
 
 /// The year of a `YYYY-MM-DD` date; anything else has none.
 fn year_from_release_date(release_date: &str) -> Option<i32> {
-    tmdb_date(Some(release_date.to_string()))?.get(..4)?.parse().ok()
+    tmdb_date(Some(release_date.to_string()))?
+        .get(..4)?
+        .parse()
+        .ok()
 }
 
 impl From<RawMovieResult> for TmdbMovieMatch {
@@ -1109,7 +1194,9 @@ impl TmdbClient {
         wanted: &str,
     ) -> Result<Option<TmdbMovieMatch>, TmdbError> {
         let wanted = (wanted, year);
-        let result = self.search_movie_raw(title, year, primary_language, wanted).await?;
+        let result = self
+            .search_movie_raw(title, year, primary_language, wanted)
+            .await?;
         if result.is_some() || year.is_none() {
             return Ok(result);
         }
@@ -1128,7 +1215,8 @@ impl TmdbClient {
             year,
             "year-scoped TMDB search found nothing — retrying without the year"
         );
-        self.search_movie_raw(title, None, primary_language, wanted).await
+        self.search_movie_raw(title, None, primary_language, wanted)
+            .await
     }
 
     /// `title`: the query sent; `wanted`: the whole scanned title the
@@ -1145,15 +1233,23 @@ impl TmdbClient {
         if let Some(year) = asked.as_deref() {
             params.push(("year", year));
         }
-        let mut found: SearchResponse<RawMovieResult> = self.get_json("/search/movie", &params).await?;
+        let mut found: SearchResponse<RawMovieResult> =
+            self.get_json("/search/movie", &params).await?;
         found.results.retain(|r| !r.title.is_empty());
         let known: Vec<_> = found
             .results
             .iter()
-            .map(|r| (vec![r.title.as_str(), r.original_title.as_str()], year_from_release_date(&r.release_date)))
+            .map(|r| {
+                (
+                    vec![r.title.as_str(), r.original_title.as_str()],
+                    year_from_release_date(&r.release_date),
+                )
+            })
             .collect();
         let best = matching::best(wanted.0, wanted.1, title, &known);
-        Ok(best.and_then(|i| found.results.into_iter().nth(i)).map(Into::into))
+        Ok(best
+            .and_then(|i| found.results.into_iter().nth(i))
+            .map(Into::into))
     }
 
     /// Searches TMDB for a TV series by title, across the same
@@ -1170,7 +1266,10 @@ impl TmdbClient {
         primary_language: &str,
     ) -> Result<Option<TmdbSeriesMatch>, TmdbError> {
         for candidate in lisek_plugin_api::query_candidates(title) {
-            if let Some(found) = self.search_series_raw(&candidate, primary_language, title).await? {
+            if let Some(found) = self
+                .search_series_raw(&candidate, primary_language, title)
+                .await?
+            {
                 return Ok(Some(found));
             }
         }
@@ -1184,15 +1283,23 @@ impl TmdbClient {
         wanted: &str,
     ) -> Result<Option<TmdbSeriesMatch>, TmdbError> {
         let params = [("query", title), ("language", primary_language)];
-        let mut found: SearchResponse<RawSeriesResult> = self.get_json("/search/tv", &params).await?;
+        let mut found: SearchResponse<RawSeriesResult> =
+            self.get_json("/search/tv", &params).await?;
         found.results.retain(|r| !r.name.is_empty());
         let known: Vec<_> = found
             .results
             .iter()
-            .map(|r| (vec![r.name.as_str(), r.original_name.as_str()], year_from_release_date(&r.first_air_date)))
+            .map(|r| {
+                (
+                    vec![r.name.as_str(), r.original_name.as_str()],
+                    year_from_release_date(&r.first_air_date),
+                )
+            })
             .collect();
         let best = matching::best(wanted, None, title, &known);
-        Ok(best.and_then(|i| found.results.into_iter().nth(i)).map(Into::into))
+        Ok(best
+            .and_then(|i| found.results.into_iter().nth(i))
+            .map(Into::into))
     }
 
     /// Fetches every poster/backdrop TMDB has cataloged for one movie and
@@ -1246,7 +1353,10 @@ impl TmdbClient {
             rating: rating_from(body.vote_average, body.vote_count),
             genres: names(body.genres, 10),
             studios: names(body.production_companies, 8),
-            keywords: names(body.keywords.map(|k| k.keywords).unwrap_or_default(), MAX_KEYWORDS),
+            keywords: names(
+                body.keywords.map(|k| k.keywords).unwrap_or_default(),
+                MAX_KEYWORDS,
+            ),
             imdb_id: imdb_title_id(body.imdb_id),
             tvdb_id: None,
             original_language: blank_to_none(body.original_language),
@@ -1261,7 +1371,10 @@ impl TmdbClient {
             poster_path: body.poster_path,
             backdrop_path: body.backdrop_path,
             collection: body.belongs_to_collection,
-            certifications: body.release_dates.map(certifications_from).unwrap_or_default(),
+            certifications: body
+                .release_dates
+                .map(certifications_from)
+                .unwrap_or_default(),
         })
     }
 
@@ -1281,7 +1394,10 @@ impl TmdbClient {
         season: i32,
         primary_language: &str,
     ) -> Result<Vec<ProviderEpisode>, TmdbError> {
-        Ok(self.season(tmdb_id, season, primary_language).await?.episodes)
+        Ok(self
+            .season(tmdb_id, season, primary_language)
+            .await?
+            .episodes)
     }
 
     /// The same request with the season's posters appended (`images`), so
@@ -1331,7 +1447,9 @@ impl TmdbClient {
         season: i32,
         primary_language: &str,
     ) -> Result<Vec<ProviderImage>, TmdbError> {
-        let body: ImagesResponse = self.get_json(&format!("/tv/{tmdb_id}/season/{season}/images"), &[]).await?;
+        let body: ImagesResponse = self
+            .get_json(&format!("/tv/{tmdb_id}/season/{season}/images"), &[])
+            .await?;
         let wanted = language_of(primary_language);
         let rank = |image: &RawImage| match image.language() {
             Some(l) if l == wanted => 0,
@@ -1363,12 +1481,19 @@ impl TmdbClient {
         primary_language: &str,
     ) -> Result<ProviderPersonDetails, TmdbError> {
         let path = format!("/person/{tmdb_id}");
-        let body: RawPerson = self.get_json(&path, &[("language", primary_language)]).await?;
+        let body: RawPerson = self
+            .get_json(&path, &[("language", primary_language)])
+            .await?;
         let mut biography = body.biography.trim().to_string();
         if biography.is_empty() && !primary_language.starts_with("en") {
-            match self.get_json::<RawPerson>(&path, &[("language", "en-US")]).await {
+            match self
+                .get_json::<RawPerson>(&path, &[("language", "en-US")])
+                .await
+            {
                 Ok(english) => biography = english.biography.trim().to_string(),
-                Err(err) => tracing::debug!(provider = "tmdb", %err, "english biography lookup failed"),
+                Err(err) => {
+                    tracing::debug!(provider = "tmdb", %err, "english biography lookup failed")
+                }
             }
         }
         Ok(ProviderPersonDetails {
@@ -1420,7 +1545,10 @@ impl TmdbClient {
             rating: rating_from(body.vote_average, body.vote_count),
             genres: names(body.genres, 10),
             studios: names(body.production_companies, 8),
-            keywords: names(body.keywords.map(|k| k.results).unwrap_or_default(), MAX_KEYWORDS),
+            keywords: names(
+                body.keywords.map(|k| k.results).unwrap_or_default(),
+                MAX_KEYWORDS,
+            ),
             imdb_id: imdb_title_id(ids.imdb_id),
             tvdb_id: ids.tvdb_id.filter(|id| *id > 0),
             original_language: blank_to_none(body.original_language),
@@ -1472,7 +1600,11 @@ impl TmdbClient {
 
     /// The TMDB id of the film or series with this IMDb id (`/find`).
     /// `Ok(None)`: TMDB does not know it, or only as the other kind.
-    pub async fn find_by_imdb_id(&self, imdb_id: &str, kind: MediaKind) -> Result<Option<u64>, TmdbError> {
+    pub async fn find_by_imdb_id(
+        &self,
+        imdb_id: &str,
+        kind: MediaKind,
+    ) -> Result<Option<u64>, TmdbError> {
         #[derive(Deserialize)]
         struct Found {
             id: u64,
@@ -1485,7 +1617,10 @@ impl TmdbClient {
             tv_results: Vec<Found>,
         }
         let found: FindResponse = match self
-            .get_json(&format!("/find/{imdb_id}"), &[("external_source", "imdb_id")])
+            .get_json(
+                &format!("/find/{imdb_id}"),
+                &[("external_source", "imdb_id")],
+            )
             .await
         {
             Ok(found) => found,
@@ -1507,7 +1642,10 @@ impl TmdbClient {
         path: &str,
         params: &[(&str, &str)],
     ) -> Result<T, TmdbError> {
-        let mut request = self.http.get(format!("{}{path}", self.base_url)).query(params);
+        let mut request = self
+            .http
+            .get(format!("{}{path}", self.base_url))
+            .query(params);
         request = if self.api_key.starts_with("eyJ") && self.api_key.matches('.').count() == 2 {
             request.bearer_auth(&self.api_key)
         } else {
@@ -1819,7 +1957,15 @@ impl MetadataProvider for TmdbProvider {
                 add_details(&mut fields, &details);
                 let images = client.movie_images(tmdb_id, primary_language).await;
                 let people = details.people.clone();
-                (fields, details.title, images, details.poster_path, details.backdrop_path, people, Vec::new())
+                (
+                    fields,
+                    details.title,
+                    images,
+                    details.poster_path,
+                    details.backdrop_path,
+                    people,
+                    Vec::new(),
+                )
             }
             MediaKind::Series => {
                 let details = match client.series_details(tmdb_id, primary_language).await {
@@ -1838,7 +1984,15 @@ impl MetadataProvider for TmdbProvider {
                 let images = client.series_images(tmdb_id, primary_language).await;
                 let people = series_people_or_none(client, tmdb_id, &details.title).await;
                 let seasons = details.seasons.clone();
-                (fields, details.title, images, details.poster_path, details.backdrop_path, people, seasons)
+                (
+                    fields,
+                    details.title,
+                    images,
+                    details.poster_path,
+                    details.backdrop_path,
+                    people,
+                    seasons,
+                )
             }
         };
         let logo_path = images.as_ref().ok().and_then(|i| i.logo_path.clone());
@@ -1884,7 +2038,11 @@ impl MetadataProvider for TmdbProvider {
         let Some(tmdb_id) = parse_tmdb_id(series_id) else {
             return Ok(Vec::new());
         };
-        match self.client().season_episodes(tmdb_id, season, primary_language).await {
+        match self
+            .client()
+            .season_episodes(tmdb_id, season, primary_language)
+            .await
+        {
             Ok(episodes) => Ok(episodes),
             Err(TmdbError::NotFound) => Ok(Vec::new()),
             Err(err) => Err(err.into()),
@@ -1900,7 +2058,11 @@ impl MetadataProvider for TmdbProvider {
         let Some(tmdb_id) = parse_tmdb_id(series_id) else {
             return Ok(ProviderSeasonDetails::default());
         };
-        match self.client().season(tmdb_id, season, primary_language).await {
+        match self
+            .client()
+            .season(tmdb_id, season, primary_language)
+            .await
+        {
             Ok(details) => Ok(details),
             Err(TmdbError::NotFound) => Ok(ProviderSeasonDetails::default()),
             Err(err) => Err(err.into()),
@@ -1916,7 +2078,11 @@ impl MetadataProvider for TmdbProvider {
         let Some(tmdb_id) = parse_tmdb_id(series_id) else {
             return Ok(Vec::new());
         };
-        match self.client().season_posters(tmdb_id, season, primary_language).await {
+        match self
+            .client()
+            .season_posters(tmdb_id, season, primary_language)
+            .await
+        {
             Ok(posters) => Ok(posters),
             Err(TmdbError::NotFound) => Ok(Vec::new()),
             Err(err) => Err(err.into()),
@@ -2559,7 +2725,10 @@ mod tests {
                 backdrop_path: Some("/sw-bg.jpg".to_string()),
             })
         );
-        assert_eq!(details.certifications, vec![("US".to_string(), "PG".to_string())]);
+        assert_eq!(
+            details.certifications,
+            vec![("US".to_string(), "PG".to_string())]
+        );
     }
 
     #[test]
@@ -2581,7 +2750,14 @@ mod tests {
         let people = people_from_credits(raw);
         let summary: Vec<_> = people
             .iter()
-            .map(|p| (p.provider_id.as_str(), p.role, p.character.as_deref(), p.order))
+            .map(|p| {
+                (
+                    p.provider_id.as_str(),
+                    p.role,
+                    p.character.as_deref(),
+                    p.order,
+                )
+            })
             .collect();
         assert_eq!(
             summary,
@@ -2592,7 +2768,10 @@ mod tests {
                 ("1", PersonRole::Writer, None, 0),
             ]
         );
-        assert_eq!(people[1].profile_url.as_deref(), Some("https://image.tmdb.org/t/p/w185/hf.jpg"));
+        assert_eq!(
+            people[1].profile_url.as_deref(),
+            Some("https://image.tmdb.org/t/p/w185/hf.jpg")
+        );
         assert_eq!(people[0].profile_url, None);
     }
 
@@ -2634,7 +2813,10 @@ mod tests {
         assert_eq!(rating_from(Some(6.534), Some(3)), Some(6.5));
         assert_eq!(rating_from(Some(7.0), Some(0)), None);
         assert_eq!(rating_from(Some(0.0), Some(10)), None);
-        assert_eq!(imdb_title_id(Some("tt0322259".into())).as_deref(), Some("tt0322259"));
+        assert_eq!(
+            imdb_title_id(Some("tt0322259".into())).as_deref(),
+            Some("tt0322259")
+        );
         assert_eq!(imdb_title_id(Some("nm0000148".into())), None);
         assert_eq!(imdb_title_id(Some("".into())), None);
     }
@@ -2675,16 +2857,35 @@ mod tests {
                     still_url: Some("https://image.tmdb.org/t/p/w780/e1.jpg".into()),
                     air_date: Some("2008-01-20".into()),
                 },
-                ProviderEpisode { season: 1, episode: 2, ..ProviderEpisode::default() },
+                ProviderEpisode {
+                    season: 1,
+                    episode: 2,
+                    ..ProviderEpisode::default()
+                },
             ]
         );
-        assert!(provider.season_episodes("1396", 9, "pl").await.unwrap().is_empty());
-        assert!(provider.season_episodes("x", 1, "pl").await.unwrap().is_empty());
+        assert!(
+            provider
+                .season_episodes("1396", 9, "pl")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            provider
+                .season_episodes("x", 1, "pl")
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
     fn tmdb_dates_must_look_like_dates() {
-        assert_eq!(tmdb_date(Some("1942-07-13".into())).as_deref(), Some("1942-07-13"));
+        assert_eq!(
+            tmdb_date(Some("1942-07-13".into())).as_deref(),
+            Some("1942-07-13")
+        );
         assert_eq!(tmdb_date(Some("".into())), None);
         assert_eq!(tmdb_date(Some("1942".into())), None);
         assert_eq!(tmdb_date(None), None);
@@ -2789,7 +2990,13 @@ mod tests {
 
         let provider = TmdbProvider::with_base_url("test-key", server.uri());
         let found = provider
-            .find_movie(&MovieQuery { title: "Star Wars", year: Some(1977) }, "en")
+            .find_movie(
+                &MovieQuery {
+                    title: "Star Wars",
+                    year: Some(1977),
+                },
+                "en",
+            )
             .await
             .unwrap()
             .unwrap();
@@ -2812,15 +3019,27 @@ mod tests {
         assert_eq!(found.fields["original_language"], "en");
         assert_eq!(found.fields["runtime_minutes"], 108);
         assert_eq!(found.fields["rating"], 6.5);
-        assert_eq!(found.fields["genres"], serde_json::json!(["Akcja", "Kryminał"]));
-        assert_eq!(found.fields["studios"], serde_json::json!(["Universal Pictures"]));
+        assert_eq!(
+            found.fields["genres"],
+            serde_json::json!(["Akcja", "Kryminał"])
+        );
+        assert_eq!(
+            found.fields["studios"],
+            serde_json::json!(["Universal Pictures"])
+        );
         assert_eq!(found.fields["tags"], serde_json::json!(["car race"]));
         assert_eq!(found.fields["imdb_id"], "tt0322259");
         assert!(found.fields.get("tvdb_id").is_none());
         let people = found.people.expect("credits were appended");
         assert_eq!(
-            people.iter().map(|p| (p.name.as_str(), p.role)).collect::<Vec<_>>(),
-            [("Mark Hamill", PersonRole::Actor), ("George Lucas", PersonRole::Director)]
+            people
+                .iter()
+                .map(|p| (p.name.as_str(), p.role))
+                .collect::<Vec<_>>(),
+            [
+                ("Mark Hamill", PersonRole::Actor),
+                ("George Lucas", PersonRole::Director)
+            ]
         );
         // The search result's own images are the fallback.
         assert_eq!(
@@ -2842,12 +3061,18 @@ mod tests {
             .mount(&server)
             .await;
         let provider = TmdbProvider::with_base_url("test-key", server.uri());
-        let query = MovieQuery { title: "Star Wars", year: Some(1977) };
+        let query = MovieQuery {
+            title: "Star Wars",
+            year: Some(1977),
+        };
         let found = provider.find_movie(&query, "en").await.unwrap().unwrap();
         assert!(found.fields["collection"].is_null());
         assert!(found.fields.get("collection").is_some());
         assert!(found.fields.get("age_rating").is_none());
-        assert_eq!(found.people, None, "no credits in the answer: keep the cast");
+        assert_eq!(
+            found.people, None,
+            "no credits in the answer: keep the cast"
+        );
 
         let failing = MockServer::start().await;
         mount_movie_search(&failing).await;
@@ -2889,7 +3114,10 @@ mod tests {
             .await;
 
         let provider = TmdbProvider::with_base_url("k", server.uri());
-        let movies = provider.search(MediaKind::Movie, "Star Wars", Some(1977), "en").await.unwrap();
+        let movies = provider
+            .search(MediaKind::Movie, "Star Wars", Some(1977), "en")
+            .await
+            .unwrap();
         assert_eq!(movies.len(), 2);
         assert_eq!(
             movies[0],
@@ -2902,8 +3130,14 @@ mod tests {
             }
         );
         assert_eq!(movies[1].year, None);
-        let series = provider.search(MediaKind::Series, "Inazuma", Some(2008), "pl").await.unwrap();
-        assert_eq!((series[0].provider_id.as_str(), series[0].year), ("34", Some(2008)));
+        let series = provider
+            .search(MediaKind::Series, "Inazuma", Some(2008), "pl")
+            .await
+            .unwrap();
+        assert_eq!(
+            (series[0].provider_id.as_str(), series[0].year),
+            ("34", Some(2008))
+        );
     }
 
     #[tokio::test]
@@ -2951,23 +3185,58 @@ mod tests {
             .await;
 
         let provider = TmdbProvider::with_base_url("k", server.uri());
-        let movie = provider.lookup(MediaKind::Movie, "11", "pl").await.unwrap().unwrap();
+        let movie = provider
+            .lookup(MediaKind::Movie, "11", "pl")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(movie.fields["title"], "Gwiezdne wojny");
         assert_eq!(movie.fields["year"], 1977);
         assert_eq!(movie.fields["overview"], "Dawno temu...");
         assert_eq!(movie.fields["collection"]["id"], "10");
         assert_eq!(movie.fields["age_rating"], 10);
         // The images request failed: the details' own images stand in.
-        assert_eq!(movie.poster_url.as_deref(), Some("https://image.tmdb.org/t/p/w500/p.jpg"));
-        assert_eq!(movie.backdrop_url.as_deref(), Some("https://image.tmdb.org/t/p/w1280/b.jpg"));
+        assert_eq!(
+            movie.poster_url.as_deref(),
+            Some("https://image.tmdb.org/t/p/w500/p.jpg")
+        );
+        assert_eq!(
+            movie.backdrop_url.as_deref(),
+            Some("https://image.tmdb.org/t/p/w1280/b.jpg")
+        );
 
-        let series = provider.lookup(MediaKind::Series, "34", "pl").await.unwrap().unwrap();
-        assert_eq!((series.fields["title"].as_str(), series.fields["year"].as_i64()), (Some("Inazuma Eleven"), Some(2008)));
+        let series = provider
+            .lookup(MediaKind::Series, "34", "pl")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                series.fields["title"].as_str(),
+                series.fields["year"].as_i64()
+            ),
+            (Some("Inazuma Eleven"), Some(2008))
+        );
         assert_eq!(series.fields["age_rating"], 6);
-        assert_eq!(series.poster_url.as_deref(), Some("https://image.tmdb.org/t/p/w500/ie-pl.jpg"));
+        assert_eq!(
+            series.poster_url.as_deref(),
+            Some("https://image.tmdb.org/t/p/w500/ie-pl.jpg")
+        );
 
-        assert!(provider.lookup(MediaKind::Movie, "999", "pl").await.unwrap().is_none());
-        assert!(provider.lookup(MediaKind::Movie, "not-a-number", "pl").await.unwrap().is_none());
+        assert!(
+            provider
+                .lookup(MediaKind::Movie, "999", "pl")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            provider
+                .lookup(MediaKind::Movie, "not-a-number", "pl")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -2997,10 +3266,23 @@ mod tests {
 
         let provider = TmdbProvider::with_base_url("k", server.uri());
         let imdb = DirectId::Imdb("tt0076759".into());
-        let found = provider.lookup_by_id(MediaKind::Movie, &imdb, "pl").await.unwrap().unwrap();
-        assert_eq!((found.provider_id.as_str(), found.title.as_str(), found.year), ("11", "Gwiezdne wojny", Some(1977)));
+        let found = provider
+            .lookup_by_id(MediaKind::Movie, &imdb, "pl")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (found.provider_id.as_str(), found.title.as_str(), found.year),
+            ("11", "Gwiezdne wojny", Some(1977))
+        );
         // The same IMDb id is no series.
-        assert!(provider.lookup_by_id(MediaKind::Series, &imdb, "pl").await.unwrap().is_none());
+        assert!(
+            provider
+                .lookup_by_id(MediaKind::Series, &imdb, "pl")
+                .await
+                .unwrap()
+                .is_none()
+        );
         // A TMDB id goes straight to the details.
         let own = provider
             .lookup_by_id(MediaKind::Movie, &DirectId::Numeric("11".into()), "pl")
@@ -3052,7 +3334,12 @@ mod tests {
 
         let provider = TmdbProvider::with_base_url("test-key", server.uri());
         let found = provider
-            .find_series(&SeriesQuery { title: "Breaking Bad" }, "pl")
+            .find_series(
+                &SeriesQuery {
+                    title: "Breaking Bad",
+                },
+                "pl",
+            )
             .await
             .unwrap()
             .unwrap();
@@ -3062,9 +3349,18 @@ mod tests {
         assert_eq!(found.fields["tagline"], "Remember my name");
         assert_eq!(found.fields["runtime_minutes"], 47);
         assert_eq!(found.fields["rating"], 8.9);
-        assert_eq!(found.fields["genres"], serde_json::json!(["Dramat", "Kryminał"]));
-        assert_eq!(found.fields["tags"], serde_json::json!(["drug dealer", "new mexico"]));
-        assert_eq!(found.fields["studios"], serde_json::json!(["Sony Pictures Television"]));
+        assert_eq!(
+            found.fields["genres"],
+            serde_json::json!(["Dramat", "Kryminał"])
+        );
+        assert_eq!(
+            found.fields["tags"],
+            serde_json::json!(["drug dealer", "new mexico"])
+        );
+        assert_eq!(
+            found.fields["studios"],
+            serde_json::json!(["Sony Pictures Television"])
+        );
         assert_eq!(found.fields["imdb_id"], "tt0903747");
         assert_eq!(found.fields["tvdb_id"], 81189);
         assert_eq!(
@@ -3106,12 +3402,23 @@ mod tests {
     #[tokio::test]
     async fn every_season_gets_its_own_poster_by_language_and_votes() {
         let server = MockServer::start().await;
-        let poster = |path: &str, lang: Option<&str>, votes: f64| {
-            serde_json::json!({"file_path": path, "iso_639_1": lang, "vote_average": votes, "vote_count": 3, "width": 1000, "height": 1500})
-        };
+        let poster = |path: &str, lang: Option<&str>, votes: f64| serde_json::json!({"file_path": path, "iso_639_1": lang, "vote_average": votes, "vote_count": 3, "width": 1000, "height": 1500});
         let seasons = [
-            (1, serde_json::json!([poster("/en1.jpg", Some("en"), 9.0), poster("/pl1.jpg", Some("pl"), 1.0), poster("/pl1b.jpg", Some("pl"), 5.0)])),
-            (2, serde_json::json!([poster("/blank2.jpg", None, 9.0), poster("/en2.jpg", Some("en"), 1.0)])),
+            (
+                1,
+                serde_json::json!([
+                    poster("/en1.jpg", Some("en"), 9.0),
+                    poster("/pl1.jpg", Some("pl"), 1.0),
+                    poster("/pl1b.jpg", Some("pl"), 5.0)
+                ]),
+            ),
+            (
+                2,
+                serde_json::json!([
+                    poster("/blank2.jpg", None, 9.0),
+                    poster("/en2.jpg", Some("en"), 1.0)
+                ]),
+            ),
             (3, serde_json::json!([])),
         ];
         for (n, posters) in seasons {
@@ -3133,13 +3440,25 @@ mod tests {
         for (n, wanted) in [(1, "/pl1b.jpg"), (2, "/en2.jpg"), (3, "/default3.jpg")] {
             let details = provider.season_details("1396", n, "pl-PL").await.unwrap();
             let season = details.season.unwrap();
-            assert_eq!(season.poster_url.unwrap(), format!("https://image.tmdb.org/t/p/w500{wanted}"));
-            assert_eq!((season.number, season.air_year, season.episode_count), (n, Some(2008), Some(1)));
+            assert_eq!(
+                season.poster_url.unwrap(),
+                format!("https://image.tmdb.org/t/p/w500{wanted}")
+            );
+            assert_eq!(
+                (season.number, season.air_year, season.episode_count),
+                (n, Some(2008), Some(1))
+            );
             // A runtime written as text is read too.
             assert_eq!(details.episodes[0].runtime_minutes, Some(58));
         }
-        assert_eq!(provider.season_details("1396", 9, "pl").await.unwrap(), ProviderSeasonDetails::default());
-        assert_eq!(provider.season_details("x", 1, "pl").await.unwrap(), ProviderSeasonDetails::default());
+        assert_eq!(
+            provider.season_details("1396", 9, "pl").await.unwrap(),
+            ProviderSeasonDetails::default()
+        );
+        assert_eq!(
+            provider.season_details("x", 1, "pl").await.unwrap(),
+            ProviderSeasonDetails::default()
+        );
     }
 
     #[tokio::test]
@@ -3156,23 +3475,54 @@ mod tests {
             ]})))
             .mount(&server)
             .await;
-        let found = TmdbProvider::with_base_url("k", server.uri()).season_posters("7", 1, "pl").await.unwrap();
-        let order: Vec<&str> = found.iter().map(|p| p.url.rsplit('/').next().unwrap()).collect();
-        assert_eq!(order, ["pl.jpg", "en.jpg", "none.jpg", "de.jpg"], "the entry without a file is skipped");
-        assert_eq!((found[0].width, found[0].language.as_deref()), (Some(2000), Some("pl")));
-        assert_eq!(found[0].preview_url.as_deref(), Some("https://image.tmdb.org/t/p/w185/pl.jpg"));
+        let found = TmdbProvider::with_base_url("k", server.uri())
+            .season_posters("7", 1, "pl")
+            .await
+            .unwrap();
+        let order: Vec<&str> = found
+            .iter()
+            .map(|p| p.url.rsplit('/').next().unwrap())
+            .collect();
+        assert_eq!(
+            order,
+            ["pl.jpg", "en.jpg", "none.jpg", "de.jpg"],
+            "the entry without a file is skipped"
+        );
+        assert_eq!(
+            (found[0].width, found[0].language.as_deref()),
+            (Some(2000), Some("pl"))
+        );
+        assert_eq!(
+            found[0].preview_url.as_deref(),
+            Some("https://image.tmdb.org/t/p/w185/pl.jpg")
+        );
     }
 
     /// BUG-W008: `reqwest::Error` prints the whole address, key included.
     #[tokio::test]
     async fn the_key_never_appears_in_an_error() {
         let provider = TmdbProvider::with_base_url("SECRETKEY123", "http://127.0.0.1:9");
-        let err = provider.search(MediaKind::Movie, "x", None, "pl").await.unwrap_err();
-        assert!(!format!("{err} {err:?}").contains("SECRETKEY123"), "{err:?}");
+        let err = provider
+            .search(MediaKind::Movie, "x", None, "pl")
+            .await
+            .unwrap_err();
+        assert!(
+            !format!("{err} {err:?}").contains("SECRETKEY123"),
+            "{err:?}"
+        );
         let server = MockServer::start().await;
-        Mock::given(method("GET")).respond_with(ResponseTemplate::new(500)).mount(&server).await;
-        let err = TmdbProvider::with_base_url("SECRETKEY123", server.uri()).check().await.unwrap_err();
-        assert!(!format!("{err} {err:?}").contains("SECRETKEY123"), "{err:?}");
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let err = TmdbProvider::with_base_url("SECRETKEY123", server.uri())
+            .check()
+            .await
+            .unwrap_err();
+        assert!(
+            !format!("{err} {err:?}").contains("SECRETKEY123"),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
@@ -3181,7 +3531,9 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/authentication"))
             .and(header("Authorization", "Bearer eyJa.b.c"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success": true})))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"success": true})),
+            )
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -3191,10 +3543,19 @@ mod tests {
             .await;
         let provider = TmdbProvider::with_base_url("eyJa.b.c", server.uri());
         provider.check().await.unwrap();
-        let err = provider.find_series(&SeriesQuery { title: "x" }, "pl").await.unwrap_err();
-        assert!(matches!(err, ProviderError::RateLimited { retry_after: Some(d) } if d == Duration::from_secs(7)), "{err:?}");
+        let err = provider
+            .find_series(&SeriesQuery { title: "x" }, "pl")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ProviderError::RateLimited { retry_after: Some(d) } if d == Duration::from_secs(7)),
+            "{err:?}"
+        );
         let sent = server.received_requests().await.unwrap();
-        assert!(sent.iter().all(|r| !r.url.as_str().contains("eyJ")), "the token is not in any address");
+        assert!(
+            sent.iter().all(|r| !r.url.as_str().contains("eyJ")),
+            "the token is not in any address"
+        );
     }
 
     /// BUG-W005: the two-word fallback used to take whatever came first.
@@ -3204,19 +3565,35 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/search/tv"))
             .and(query_param("query", "the last"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": [
-                {"id": 1, "name": "The Last of Us", "original_name": "The Last of Us"}
-            ]})))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": [
+                    {"id": 1, "name": "The Last of Us", "original_name": "The Last of Us"}
+                ]})),
+            )
             .mount(&server)
             .await;
         Mock::given(method("GET"))
             .and(path("/search/tv"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": []})))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": []})),
+            )
             .mount(&server)
             .await;
         let client = TmdbClient::with_base_url("k", server.uri());
-        assert_eq!(client.search_series("The Last Holiday Family Videos", "pl").await.unwrap(), None);
-        assert!(client.search_series("The Last of Us Extended", "pl").await.unwrap().is_some());
+        assert_eq!(
+            client
+                .search_series("The Last Holiday Family Videos", "pl")
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            client
+                .search_series("The Last of Us Extended", "pl")
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// One broken entry must not cost the whole answer.
@@ -3231,7 +3608,14 @@ mod tests {
             .mount(&server)
             .await;
         let client = TmdbClient::with_base_url("k", server.uri());
-        assert_eq!(client.search_movie("Matrix", None, "pl").await.unwrap().map(|m| m.tmdb_id), Some(603));
+        assert_eq!(
+            client
+                .search_movie("Matrix", None, "pl")
+                .await
+                .unwrap()
+                .map(|m| m.tmdb_id),
+            Some(603)
+        );
     }
 
     /// Shapes: <https://developer.themoviedb.org/reference/movie-details>,
@@ -3254,12 +3638,33 @@ mod tests {
             .mount(&server)
             .await;
         let provider = TmdbProvider::with_base_url("k", server.uri());
-        let mut found = provider.lookup(MediaKind::Movie, "603", "pl").await.unwrap().unwrap();
-        let extra: std::collections::BTreeMap<_, _> = extended::take(&mut found.fields).into_iter().collect();
-        assert_eq!(extra["videos"][0], serde_json::json!({ "site": "YouTube", "key": "abc", "type": "Trailer", "name": "T" }));
-        assert_eq!(extra["facts"], serde_json::json!({ "status": "Released", "budget": 63000000 }));
-        assert_eq!(extra["watch_providers"]["countries"].as_object().unwrap().len(), 1, "only the countries kept");
-        assert_eq!(extra["recommendations"][0], serde_json::json!({ "id": 604, "title": "Reaktywacja" }));
+        let mut found = provider
+            .lookup(MediaKind::Movie, "603", "pl")
+            .await
+            .unwrap()
+            .unwrap();
+        let extra: std::collections::BTreeMap<_, _> =
+            extended::take(&mut found.fields).into_iter().collect();
+        assert_eq!(
+            extra["videos"][0],
+            serde_json::json!({ "site": "YouTube", "key": "abc", "type": "Trailer", "name": "T" })
+        );
+        assert_eq!(
+            extra["facts"],
+            serde_json::json!({ "status": "Released", "budget": 63000000 })
+        );
+        assert_eq!(
+            extra["watch_providers"]["countries"]
+                .as_object()
+                .unwrap()
+                .len(),
+            1,
+            "only the countries kept"
+        );
+        assert_eq!(
+            extra["recommendations"][0],
+            serde_json::json!({ "id": 604, "title": "Reaktywacja" })
+        );
         assert!(extra.keys().all(|k| EXTENDED.iter().any(|c| c.kind == k)));
         assert_eq!(found.fields["imdb_id"], "tt0133093");
         assert!(found.fields.get(extended::KEY).is_none());

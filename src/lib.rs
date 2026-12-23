@@ -321,7 +321,8 @@ pub struct TmdbExtras {
 /// (<https://developer.themoviedb.org/docs/append-to-response>).
 const EXTENDED_APPEND: &str = "videos,alternative_titles,recommendations,watch/providers";
 
-/// The kinds of [`extended_from`]; all come with the details request.
+/// The kinds of [`extended_from`], which come with the details request, and
+/// `images`, which needs one more.
 const EXTENDED: &[extended::Capability] = &[
     extended::free("videos"),
     extended::free("titles"),
@@ -329,7 +330,10 @@ const EXTENDED: &[extended::Capability] = &[
     extended::free("watch_providers"),
     extended::free("external_links"),
     extended::free("facts"),
+    extended::request("images"),
 ];
+/// Addresses kept per sort of picture.
+const MAX_IMAGES: usize = 40;
 
 /// What the details answered beyond the fields used today. `rest`: the
 /// answer's other keys. Lists are cut to what a page could show.
@@ -1441,6 +1445,36 @@ impl TmdbClient {
     /// `/tv/{id}/season/{n}/images`: every poster of a season, in the order
     /// the server would choose them: the language asked for, English, no
     /// text, the rest; more votes first within each.
+    /// Addresses of a title's pictures, best scored first
+    /// (<https://developer.themoviedb.org/reference/movie-images>). The
+    /// pictures themselves are not downloaded.
+    async fn images(&self, media: &str, tmdb_id: u64) -> Result<serde_json::Value, TmdbError> {
+        let body: ImagesResponse = self
+            .get_json(&format!("/{media}/{tmdb_id}/images"), &[])
+            .await?;
+        let entries = |mut images: Vec<RawImage>| {
+            images.sort_by(|a, b| b.votes().total_cmp(&a.votes()));
+            images
+                .iter()
+                .take(MAX_IMAGES)
+                .map(|i| {
+                    serde_json::json!({
+                        "url": image_url(&i.file_path, "original"),
+                        "language": i.language(),
+                        "width": i.width,
+                        "height": i.height,
+                        "score": i.vote_average,
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        Ok(extended::compact(serde_json::json!({
+            "posters": entries(body.posters),
+            "backdrops": entries(body.backdrops),
+            "logos": entries(body.logos),
+        })))
+    }
+
     pub async fn season_posters(
         &self,
         tmdb_id: u64,
@@ -2091,6 +2125,27 @@ impl MetadataProvider for TmdbProvider {
 
     fn capabilities(&self) -> &'static [extended::Capability] {
         EXTENDED
+    }
+
+    async fn extended(
+        &self,
+        media: MediaKind,
+        provider_id: &str,
+        kind: &str,
+        _primary_language: &str,
+    ) -> Result<Option<serde_json::Value>, ProviderError> {
+        let (Some(tmdb_id), "images") = (parse_tmdb_id(provider_id), kind) else {
+            return Ok(None);
+        };
+        let media = match media {
+            MediaKind::Movie => "movie",
+            MediaKind::Series => "tv",
+        };
+        match self.client().images(media, tmdb_id).await {
+            Ok(images) => Ok(Some(images)),
+            Err(TmdbError::NotFound) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// `/authentication`: checks the key and nothing else
@@ -3668,5 +3723,40 @@ mod tests {
         assert!(extra.keys().all(|k| EXTENDED.iter().any(|c| c.kind == k)));
         assert_eq!(found.fields["imdb_id"], "tt0133093");
         assert!(found.fields.get(extended::KEY).is_none());
+    }
+
+    #[tokio::test]
+    async fn extra_images_are_addresses_and_only_on_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/tv/1396/images"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "posters": [{ "file_path": "/a.jpg", "vote_average": 1.0 }, { "file_path": "/b.jpg", "vote_average": 5.0, "iso_639_1": "pl" }],
+                "backdrops": [], "logos": "odd"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = TmdbProvider::with_base_url("k", server.uri());
+        let found = provider
+            .extended(MediaKind::Series, "1396", "images", "pl")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found["posters"][0]["language"], "pl");
+        assert!(
+            found["posters"][0]["url"]
+                .as_str()
+                .unwrap()
+                .ends_with("/original/b.jpg")
+        );
+        assert!(found.get("backdrops").is_none() && found.get("logos").is_none());
+        assert!(
+            provider
+                .extended(MediaKind::Series, "1396", "reviews", "pl")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }
